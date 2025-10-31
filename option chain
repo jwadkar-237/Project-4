@@ -1,0 +1,282 @@
+"""
+option_algo_trap_simulation.py
+
+Educational simulation of an "illiquid option / algo trap" for demonstration and
+publishing to GitHub. This is a single-file Python script you can upload to a
+repository. It simulates algos providing wide quotes, pumping price when a
+human posts a visible buy, then dumping into that buyer when a trigger is met.
+
+Usage:
+    python option_algo_trap_simulation.py --fair-price 40 --human-size 10
+
+Outputs:
+ - CSV of trade log: option_algo_trap_simulation.csv
+ - PNG chart of last traded price: price_chart.png
+
+Requirements:
+ - Python 3.8+
+ - numpy
+ - pandas
+ - matplotlib
+
+This code is for educational/demonstration purposes only.
+"""
+
+import argparse
+import math
+import random
+import csv
+from typing import List, Dict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+def best_bid(book: List[Dict]):
+    bids = [o for o in book if o['side'] == 'buy' and o['size'] > 0]
+    if not bids:
+        return None
+    return max(bids, key=lambda x: x['price'])
+
+
+def best_ask(book: List[Dict]):
+    asks = [o for o in book if o['side'] == 'sell' and o['size'] > 0]
+    if not asks:
+        return None
+    return min(asks, key=lambda x: x['price'])
+
+
+def match_market_buy(book: List[Dict], size: float, aggressor: str):
+    trades = []
+    while size > 0:
+        ba = best_ask(book)
+        if not ba:
+            break
+        trade_size = min(size, ba['size'])
+        ba['size'] -= trade_size
+        size -= trade_size
+        trades.append({'buyer': aggressor, 'seller': ba['agent'], 'price': ba['price'], 'size': trade_size})
+    return trades
+
+
+def add_order(book: List[Dict], agent: str, side: str, price: float, size: float):
+    book.append({'agent': agent, 'side': side, 'price': float(price), 'size': float(size)})
+
+
+def run_simulation(
+        fair_price: float = 40.0,
+        algo_bid_init: float = 20.0,
+        algo_ask_init: float = 80.0,
+        human_limit_price: float = 21.0,
+        human_size: int = 10,
+        algo_step: float = 1.0,
+        target_rise_pct: float = 0.20,
+        max_steps: int = 200,
+        random_seed: int = 2
+) -> Dict:
+    """Run one simulation and return results and a trade log DataFrame."""
+    random.seed(random_seed)
+    np.random.seed(random_seed)
+
+    target_price = fair_price * (1 + target_rise_pct)
+
+    order_book: List[Dict] = []
+    # initial algo anchors
+    add_order(order_book, 'algo_bid', 'buy', algo_bid_init, 100)
+    add_order(order_book, 'algo_ask', 'sell', algo_ask_init, 100)
+    # visible human limit
+    add_order(order_book, 'human', 'buy', human_limit_price, human_size)
+
+    trade_log: List[Dict] = []
+    last_price = None
+
+    algo_state = 'providing'
+    step = 0
+    human_filled = 0
+    human_cash = 0.0
+
+    pump_price = algo_bid_init
+
+    while step < max_steps:
+        step += 1
+
+        bb = best_bid(order_book)
+        ba = best_ask(order_book)
+
+        # crossing
+        if bb and ba and bb['price'] >= ba['price']:
+            trade_size = min(bb['size'], ba['size'])
+            price = (bb['price'] + ba['price']) / 2.0
+            trade = {'step': step, 'buyer': bb['agent'], 'seller': ba['agent'], 'price': price, 'size': trade_size}
+            trade_log.append(trade)
+            last_price = price
+            bb['size'] -= trade_size
+            ba['size'] -= trade_size
+
+            if trade['buyer'] == 'human':
+                human_filled += trade['size']
+                human_cash -= trade['price'] * trade['size']
+            if trade['seller'] == 'human':
+                human_filled -= trade['size']
+                human_cash += trade['price'] * trade['size']
+            continue
+
+        # state transitions
+        if algo_state == 'providing':
+            human_orders = [o for o in order_book if o['agent'] == 'human' and o['side'] == 'buy' and o['size'] > 0]
+            if human_orders:
+                algo_state = 'pumping'
+                pump_price = best_bid(order_book)['price'] if best_bid(order_book) else algo_bid_init
+                # reduce algo sizes to mimic thin liquidity
+                for o in order_book:
+                    if o['agent'].startswith('algo'):
+                        o['size'] = min(o['size'], 20)
+                continue
+
+        if algo_state == 'pumping':
+            pump_price = pump_price + algo_step
+            trade = {'step': step, 'buyer': 'algo_buyer', 'seller': 'algo_seller', 'price': pump_price, 'size': 1}
+            trade_log.append(trade)
+            last_price = trade['price']
+
+            # human occasionally converts limit to market
+            human_orders = [o for o in order_book if o['agent'] == 'human' and o['side'] == 'buy' and o['size'] > 0]
+            if human_orders and last_price >= human_limit_price + 1 and random.random() < 0.35:
+                h = human_orders[0]
+                trades = match_market_buy(order_book, h['size'], aggressor='human')
+                for t in trades:
+                    trec = {'step': step, **t}
+                    trade_log.append(trec)
+                    last_price = t['price']
+                    human_filled += t['size']
+                    human_cash -= t['price'] * t['size']
+
+            if last_price >= target_price or math.isclose(last_price, target_price):
+                algo_state = 'dumping'
+                # remove other algo sell orders
+                order_book = [o for o in order_book if not (o['agent'].startswith('algo') and o['side'] == 'sell')]
+                add_order(order_book, 'algo_dump', 'sell', target_price, 100)
+                # ensure restore bid exists
+                existing = [o for o in order_book if o['agent'] == 'algo_bid' and o['side'] == 'buy']
+                if not existing:
+                    add_order(order_book, 'algo_bid', 'buy', algo_bid_init, 100)
+                continue
+
+        if algo_state == 'dumping':
+            human_orders = [o for o in order_book if o['agent'] == 'human' and o['side'] == 'buy' and o['size'] > 0]
+            if human_orders:
+                h = human_orders[0]
+                if random.random() < 0.8:
+                    trades = match_market_buy(order_book, h['size'], aggressor='human')
+                    for t in trades:
+                        trec = {'step': step, **t}
+                        trade_log.append(trec)
+                        last_price = t['price']
+                        human_filled += t['size']
+                        human_cash -= t['price'] * t['size']
+                    algo_state = 'restoring'
+                    # remove dumping ask and restore wide quotes
+                    order_book = [o for o in order_book if o['agent'] != 'algo_dump']
+                    order_book = [o for o in order_book if not o['agent'].startswith('algo')]
+                    add_order(order_book, 'algo_bid', 'buy', algo_bid_init, 100)
+                    add_order(order_book, 'algo_ask', 'sell', algo_ask_init, 100)
+                    continue
+            else:
+                algo_state = 'restoring'
+                continue
+
+        if algo_state == 'restoring':
+            if last_price is None:
+                last_price = (algo_bid_init + algo_ask_init) / 2.0
+            if last_price > fair_price:
+                last_price = last_price - algo_step * 0.8
+            else:
+                last_price = last_price + algo_step * 0.2
+            trade = {'step': step, 'buyer': 'algo_buyer', 'seller': 'algo_seller', 'price': round(last_price, 2), 'size': 1}
+            trade_log.append(trade)
+            if last_price <= fair_price + 1:
+                break
+
+    df = pd.DataFrame(trade_log)
+    if not df.empty:
+        df['price'] = df['price'].astype(float)
+        df['size'] = df['size'].astype(float)
+
+    human_avg_price = None
+    if human_filled > 0:
+        human_avg_price = round((-human_cash) / human_filled, 6)
+
+    summary = {
+        'human_filled': int(human_filled),
+        'human_avg_price': human_avg_price,
+        'human_unrealized_loss_per_unit_vs_fair': round(human_avg_price - fair_price, 6) if human_avg_price is not None else None,
+        'target_price_trigger': target_price,
+        'final_last_price': round(last_price, 6) if last_price is not None else None,
+        'algo_state_end': algo_state,
+        'trade_log': df
+    }
+    return summary
+
+
+def save_outputs(summary: Dict, csv_path: str = 'option_algo_trap_simulation.csv', png_path: str = 'price_chart.png'):
+    df: pd.DataFrame = summary['trade_log']
+    if not df.empty:
+        df.to_csv(csv_path, index=False)
+
+        # plot last price by step
+        last_by_step = df.groupby('step')['price'].last().reset_index()
+        plt.figure(figsize=(10, 4))
+        plt.plot(last_by_step['step'], last_by_step['price'])
+        plt.xlabel('Simulation step')
+        plt.ylabel('Last trade price')
+        plt.title('Last traded price over simulation steps')
+        plt.grid(True)
+        plt.tight_layout()
+        plt.savefig(png_path)
+        plt.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Simulate an illiquid-option algo trap scenario')
+    parser.add_argument('--fair-price', type=float, default=40.0)
+    parser.add_argument('--algo-bid', type=float, default=20.0)
+    parser.add_argument('--algo-ask', type=float, default=80.0)
+    parser.add_argument('--human-limit', type=float, default=21.0)
+    parser.add_argument('--human-size', type=int, default=10)
+    parser.add_argument('--algo-step', type=float, default=1.0)
+    parser.add_argument('--target-rise-pct', type=float, default=0.20)
+    parser.add_argument('--steps', type=int, default=200)
+    parser.add_argument('--seed', type=int, default=2)
+    parser.add_argument('--csv', type=str, default='option_algo_trap_simulation.csv')
+    parser.add_argument('--png', type=str, default='price_chart.png')
+
+    args = parser.parse_args()
+
+    summary = run_simulation(
+        fair_price=args.fair_price,
+        algo_bid_init=args.algo_bid,
+        algo_ask_init=args.algo_ask,
+        human_limit_price=args.human_limit,
+        human_size=args.human_size,
+        algo_step=args.algo_step,
+        target_rise_pct=args.target_rise_pct,
+        max_steps=args.steps,
+        random_seed=args.seed
+    )
+
+    print('SUMMARY:')
+    print(f"Human filled: {summary['human_filled']}")
+    print(f"Human avg price: {summary['human_avg_price']}")
+    print(f"Unrealized loss/unit vs fair: {summary['human_unrealized_loss_per_unit_vs_fair']}")
+    print(f"Target trigger price: {summary['target_price_trigger']}")
+    print(f"Final last price: {summary['final_last_price']}")
+    print(f"Algo state end: {summary['algo_state_end']}")
+
+    save_outputs(summary, csv_path=args.csv, png_path=args.png)
+    print(f"Saved trade log CSV to: {args.csv}")
+    print(f"Saved price chart PNG to: {args.png}")
+
+
+if __name__ == '__main__':
+    main()
